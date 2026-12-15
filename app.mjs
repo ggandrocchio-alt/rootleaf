@@ -26,9 +26,10 @@ const summary=body=>String(body||'').slice(0,2000).replace(/<[^>]*>/g,' ').repla
 const locKey=x=>x.kind+':'+(x.play_url||x.link||x.url||x.key||'');
 const types=()=>Object.keys(labels).map(n=>'<button class="navbtn '+(tab===n?'selected':'')+'" data-do="nav" data-id="'+n+'" '+(tab===n?'aria-current="page"':'')+'>'+ico(navIcons[n])+E(labels[n])+'</button>').join('');
 const msg=t=>{clearTimeout(toastTimer);$('#toast').textContent=t;toastTimer=setTimeout(()=>$('#toast').textContent='',4500);};
-const emptyPanel=(h,p,action='')=>'<div class="empty"><img src="/icon.svg" alt=""><h2>'+E(h)+'</h2><p>'+E(p)+'</p>'+action+'</div>';
+const emptyPanel=(h,p,action='')=>'<div class="empty"><img src="./icon.svg" alt=""><h2>'+E(h)+'</h2><p>'+E(p)+'</p>'+action+'</div>';
 let authControls, epoch=0, controller=new AbortController(), cloud=null, cloudRevision=0;
 let accountStatus=configured?'Verifica dell’accesso…':'', loadingAccount=configured, currentUid=null, saving=false;
+let cachedReadOnly=false;
 let cacheKey='main', sessionForRefresh=null;
 function readLocal(key){
  return new Promise((resolve,reject)=>{const r=db.transaction('state').objectStore('state').get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
@@ -50,15 +51,21 @@ async function setAccount(session){
  controller.abort();controller=new AbortController();
  sessionForRefresh=session;cloud=null;cloudRevision=0;currentUid=session?.uid??null;
  cacheKey=currentUid?'cloud:'+currentUid:'main';library=empty();
- loadingAccount=true;accountStatus='Caricamento della libreria…';saving=false;busy=false;
+ loadingAccount=true;cachedReadOnly=false;accountStatus='Caricamento della libreria…';saving=false;busy=false;
  clearPrivateView();to('settings');
+ let replica;
  try{
   if(session){
    const {openFirebaseLibrary}=await import('./firebase-store.mjs');
    if(token!==epoch)return;
    const key=cacheKey+':records';
    const cache={get:()=>readLocal(key),put:value=>{if(token===epoch)return putLocal(key,value);}};
-   const replica=openFirebaseLibrary({...session,cache,signal:controller.signal});
+   const checkpoint={get:()=>readLocal(key+':partial'),put:value=>{if(token===epoch)return putLocal(key+':partial',value);}};
+   replica=openFirebaseLibrary({...session,cache,checkpoint,signal:controller.signal,onProgress:count=>{
+    if(token!==epoch)return;
+    accountStatus='Caricamento della libreria: '+count.toLocaleString('it-IT')+' elementi letti…';
+    const node=$('#cloud-status');if(node)node.textContent=accountStatus;
+   }});
    const state=await replica.read();
    if(token!==epoch)return;
    if(!state){accountStatus='Libreria Firebase non ancora attivata per questo account.';return;}
@@ -69,8 +76,19 @@ async function setAccount(session){
    if(prior)library=parseLibrary(prior);
   }
   accountStatus=session?'Libreria Firebase collegata':'Modalità ospite · dati solo su questo browser';
- }catch{
-  if(token===epoch)accountStatus=session?'Libreria cloud non disponibile. Esci e accedi di nuovo per riprovare.':'Dati locali non disponibili.';
+ }catch(err){
+  if(token!==epoch)return;
+  accountStatus=!session?'Dati locali non disponibili.':
+   ['auth','network','service','quota','conflict'].includes(err?.code)?err.message:
+   'Non sono riuscito a leggere la libreria Firebase. Riprova con «Rileggi Firebase».';
+  if(replica?.readCached&&['network','service','quota','conflict'].includes(err?.code)){
+   const cached=await replica.readCached();
+   if(cached&&token===epoch){
+    library=cached;
+    cachedReadOnly=true;
+    accountStatus+=' È disponibile l’ultima copia salvata in questo browser, in sola lettura.';
+   }
+  }
  }finally{
   if(token===epoch){loadingAccount=false;render();}
  }
@@ -110,7 +128,7 @@ function sidebar(){
   const feeds=news().filter(x=>x.folder===parent).map(f=>'<div class="source"><button class="navbtn '+(selected===f.id&&tab==='feed'?'selected':'')+'" data-do="source" data-id="'+f.id+'">'+ico('feed')+'<span>'+E(f.name)+'</span></button></div>').join('');
   return library.folders.filter(x=>x.parent===parent).map(f=>'<details open class="source"><summary>'+ico('folder')+' '+E(f.name)+'</summary><div class="sub">'+tree(f.id,d+1)+'</div></details>').join('')+feeds;
  };
- $('#rail').innerHTML='<div class="brand"><img src="/icon.svg" alt="">Rootleaf</div><nav>'+types()+'</nav><div class="section-label">Fonti seguite</div><div class="sources"><button class="navbtn '+(tab==='feed'&&!selected?'selected':'')+'" data-do="source" data-id="0">'+ico('feed')+'Tutti i feed</button>'+tree()+'</div><div class="foot secondary">Rootleaf Web · Libreria sul dispositivo</div>';
+ $('#rail').innerHTML='<div class="brand"><img src="./icon.svg" alt="">Rootleaf</div><nav>'+types()+'</nav><div class="section-label">Fonti seguite</div><div class="sources"><button class="navbtn '+(tab==='feed'&&!selected?'selected':'')+'" data-do="source" data-id="0">'+ico('feed')+'Tutti i feed</button>'+tree()+'</div><div class="foot secondary">Rootleaf Web · Libreria sul dispositivo</div>';
  $('#mobile').innerHTML=types();
 }
 function head(k,title,sub,buttons){
@@ -153,9 +171,13 @@ function render(){
  sidebar();
  const c=$('#content');
  if(active){renderReader();return;}
+ if(tab!=='settings'&&currentUid&&!cloud&&!cachedReadOnly){
+  head('La tua libreria',labels[tab],accountStatus,'');
+  c.innerHTML=loadingAccount?'':emptyPanel('Libreria non disponibile','Le tue fonti non sono state cancellate.',btn('google-sync','refresh','Rileggi Firebase')+btn('nav','gear','Impostazioni','','settings'));return;
+ }
  if(tab==='feed'){
   const f=getFeed(selected);
-  head('La tua rassegna',f?.name||'Tutti i feed',f?'Articoli della fonte selezionata':news().length+' fonti attive',btn('refresh','refresh','Aggiorna','ghost')+btn('add-feed','plus','Aggiungi feed','solid'));
+  head('La tua rassegna',f?.name||'Tutti i feed',cachedReadOnly?'Copia locale · sola lettura':f?'Articoli della fonte selezionata':news().length+' fonti attive',btn('refresh','refresh','Aggiorna','ghost')+btn('add-feed','plus','Aggiungi feed','solid'));
   if(!news().length){c.innerHTML=emptyPanel('La tua rassegna comincia qui','Aggiungi un feed o importa le fonti che segui già su Android.',btn('add-feed','plus','Aggiungi il primo feed','solid')+btn('settings-import','download','Importa da Rootleaf'));return;}
   c.innerHTML=filterBar()+'<div class="status" id="progress" role="status"></div>'+(f?'<div class="toolbar"><span class="chip">'+E(f.url)+'</span>'+btn('move-feed','folder','Cartella','',f.id)+btn('archive-feed','archive','Archivia fonte','',f.id)+'</div><br>':'')+'<div id="items"></div>';
  }else if(tab==='boards'){
@@ -173,8 +195,8 @@ function render(){
   }
   c.innerHTML=toggles+filterBar()+'<div id="items"></div>';
  }else{
-  head('La tua libreria','Impostazioni',currentUid?'Le modifiche alla libreria collegata sono salvate su Firebase.':'I dati dell’ospite restano nel browser fino a quando li esporti.','');
-  const account=configured?'<div class="panel"><h2>Account Google</h2><p>'+E(accountStatus)+'</p>'+(authControls?currentUid?btn('google-sync','refresh','Rileggi Firebase')+btn('google-out','close','Esci da Google'):loadingAccount?'':btn('google-in','link','Accedi con Google','solid'):'')+'</div>':'';
+  head('La tua libreria','Impostazioni',currentUid?(cloud?'Le modifiche alla libreria collegata sono salvate su Firebase.':cachedReadOnly?'Stai visualizzando l’ultima copia locale.':'Nessuna modifica verrà inviata finché la libreria non sarà collegata.'):'I dati dell’ospite restano nel browser fino a quando li esporti.','');
+  const account=configured?'<div class="panel"><h2>Account Google</h2><p id="cloud-status" role="status">'+E(accountStatus)+'</p>'+(authControls?currentUid?btn('google-sync','refresh','Rileggi Firebase')+btn('google-out','close','Esci da Google'):loadingAccount?'':btn('google-in','link','Accedi con Google','solid'):'')+'</div>':'';
   c.innerHTML=account+'<div class="panel"><h2>Libreria Android</h2><p>Importa il JSON di Rootleaf (versione 5) oppure un OPML. Il file esportato è leggibile da Rootleaf Android. Su web il passaggio è manuale: il file su Drive non viene modificato da solo.</p><div class="actions">'+(currentUid?'':btn('import-json','folder','Importa JSON'))+btn('export-json','download','Esporta JSON')+btn('import-opml','feed','Importa OPML')+btn('export-opml','download','Esporta OPML')+'</div></div><div class="panel"><h2>Aspetto e installazione</h2><label>Tema <select id="theme">'+opts([['dark','Scuro'],['light','Chiaro']],presentation.theme)+'</select></label><p>Su Android o Mac usa «Installa» nel menu del browser; su iPhone usa Safari → Condividi → Aggiungi alla schermata Home.</p>'+(installPrompt?btn('install','download','Installa Rootleaf','solid'):'')+'</div><div class="panel"><h2>Organizza le fonti</h2><p>Le cartelle sono visibili nel menu Fonti. Puoi creare sottocartelle o spostare una fonte dalla sua scheda.</p><div>'+btn('add-folder','folder','Nuova cartella')+'</div></div>';
  }
  renderItems();
@@ -250,7 +272,7 @@ let pinFrom='';
 async function click(a,id){
  switch(a){
   case 'google-in':return authControls?.signIn();
-  case 'google-sync':{if(!saving&&sessionForRefresh)return setAccount(sessionForRefresh);return;}
+  case 'google-sync':{if(!saving&&!loadingAccount&&sessionForRefresh)return setAccount(sessionForRefresh);return;}
   case 'google-out':{
    ++epoch;controller.abort();cloud=null;sessionForRefresh=null;library=empty();
    loadingAccount=true;accountStatus='Disconnessione…';clearPrivateView();to('settings');
@@ -262,7 +284,7 @@ async function click(a,id){
   case 'source':to('feed');selected=+id;return render();
   case 'drawer':$('#rail').classList.toggle('open');$('#mobile-scrim').hidden=!$('#rail').classList.contains('open');return;
   case 'add-feed':return addFeedDialog();
-  case 'refresh':return refresh();
+  case 'refresh':if(cachedReadOnly){msg('Rileggi Firebase prima di aggiornare le fonti.');return;}return refresh();
   case 'page':page=+id;renderItems();$('#items')?.scrollIntoView();return;
   case 'close':return escapeDialog();
   case 'board':to('boards');board=+id;return render();
@@ -274,8 +296,13 @@ async function click(a,id){
   case 'read':{
    stopSpeech();active=id;if(location.hash!=='#lettura')history.pushState(null,'','#lettura');
    const [kind,p]=id.split('_');const row=pickData(kind,p);
-   if(row&&!row.seen&&kind==='article'){await change(d=>d.articles[+p].seen=true);}
-   render();window.scrollTo(0,0);return;
+   const token=epoch;
+   render();window.scrollTo(0,0);
+   if(row&&!row.seen&&kind==='article'&&!cachedReadOnly){
+    try{await change(d=>d.articles[+p].seen=true);}
+    catch{if(token===epoch)msg('Articolo aperto; non è stato possibile salvarlo come letto.');}
+   }
+   return;
   }
   case 'seen':{
    const [kind,p]=id.split('_');

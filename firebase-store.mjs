@@ -4,7 +4,8 @@ const fieldsToDoc=x=>({fields:Object.fromEntries(Object.entries(x).map(([k,v])=>
 const decode=x=>Object.fromEntries(Object.entries(x.fields||{}).map(([k,v])=>[k,'integerValue'in v?Number(v.integerValue):'booleanValue'in v?v.booleanValue:v.stringValue]));
 const validGeneration=g=>typeof g==='string'&&/^g_[A-Za-z0-9_-]{16,68}$/.test(g);
 const conflict=()=>Object.assign(Error('La libreria su Firebase è cambiata. Le modifiche locali non sono state sovrascritte.'),{code:'conflict'});
-const timeout=(outer)=>outer?AbortSignal.any([outer,AbortSignal.timeout(35000)]):AbortSignal.timeout(35000);
+const PAGE_SIZE=500;
+const problem=(code,message)=>Object.assign(Error(message),{code});
 const configs=(uid,projectId)=>{
  if(!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)||!(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(projectId)))throw Error('Configurazione Firebase non valida.');
  const root='projects/'+projectId+'/databases/(default)/documents';
@@ -39,25 +40,41 @@ function changes(before,after,rev) {
  return result;
 }
 
-export function openFirebaseLibrary({getIdToken,uid,projectId,cache,signal,fetcher=globalThis.fetch}) {
+export function openFirebaseLibrary({getIdToken,uid,projectId,cache,checkpoint,onProgress,signal,fetcher=globalThis.fetch}) {
  const {root,path,base,name}=configs(uid,projectId);
  let state=null;
  async function call(suffix,body){
-  signal?.throwIfAborted();
-  const token=await getIdToken();
-  if(!token)throw Error('Accedi con Google per usare Firebase.');
-  signal?.throwIfAborted();
-  const res=await fetcher(base+suffix,{method:body?'POST':'GET',signal:timeout(signal),cache:'no-store',
-   headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
-  if(res.status===404&&!body)return null;
-  if(!res.ok){
-   const code=(await res.json().catch(()=>({})))?.error?.status;
-   if(['ABORTED','FAILED_PRECONDITION','ALREADY_EXISTS'].includes(code))throw conflict();
-   if([401,403].includes(res.status))throw Error('Questo account non ha accesso alla libreria Firebase.');
-   if(res.status===429)throw Error('Limite Firebase raggiunto. Le modifiche non sono state inviate.');
-   throw Error('Firebase non disponibile ('+res.status+').');
+  if(signal?.aborted)throw signal.reason;
+  let token;
+  try{token=await getIdToken();}catch(err){
+   if(signal?.aborted)throw signal.reason;
+   if(/network/.test(err?.code||''))throw problem('network','Connessione a Firebase non disponibile. Riprova con «Rileggi Firebase».');
+   throw problem('auth','Sessione Google non valida. Esci e accedi di nuovo.');
   }
-  return res.json();
+  if(!token)throw problem('auth','Accedi con Google per usare Firebase.');
+  if(signal?.aborted)throw signal.reason;
+  const controller=new AbortController();
+  const cancel=()=>controller.abort();
+  signal?.addEventListener('abort',cancel,{once:true});
+  const timer=setTimeout(cancel,45000);
+  try{
+   const res=await fetcher(base+suffix,{method:body?'POST':'GET',signal:controller.signal,cache:'no-store',
+    headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+   if(res.status===404&&!body)return null;
+   if(!res.ok){
+    const code=(await res.json().catch(()=>({})))?.error?.status;
+    if(['ABORTED','FAILED_PRECONDITION','ALREADY_EXISTS'].includes(code))throw conflict();
+    if([401,403].includes(res.status))throw problem('auth','Questo account non ha accesso alla libreria Firebase. Usa lo stesso account Google con cui l’hai attivata.');
+    if(res.status===429||code==='RESOURCE_EXHAUSTED')throw problem('quota','Firebase ha raggiunto il limite di letture. I dati non sono stati modificati; riprova dopo il ripristino della quota.');
+    throw problem('service','Firebase non disponibile ('+res.status+'). Riprova con «Rileggi Firebase».');
+   }
+   return await res.json();
+  }catch(err){
+   if(signal?.aborted)throw signal.reason;
+   if(controller.signal.aborted)throw problem('network','Firebase non ha risposto in tempo. Riprova con «Rileggi Firebase».');
+   if(err instanceof TypeError)throw problem('network','Connessione a Firebase non disponibile. Riprova con «Rileggi Firebase».');
+   throw err;
+  }finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);}
  }
  async function head(){
   const doc=await call('/'+path);
@@ -71,17 +88,35 @@ export function openFirebaseLibrary({getIdToken,uid,projectId,cache,signal,fetch
   const parent=genPath(h.generation), prefix=root+'/'+parent+'/records';
   const condition=(op,v)=>({fieldFilter:{field:{fieldPath:'rev'},op,value:{integerValue:String(v)}}});
   const filters=after?[condition('GREATER_THAN',after),condition('LESS_THAN_OR_EQUAL',h.revision)]:[condition('LESS_THAN_OR_EQUAL',h.revision)];
-  const rows=await call('/'+parent+':runQuery',{structuredQuery:{from:[{collectionId:'records'}],
-   where:filters.length===1?filters[0]:{compositeFilter:{op:'AND',filters}},
-   orderBy:[{field:{fieldPath:'rev'},direction:'ASCENDING'}]}});
-  if(!Array.isArray(rows))throw Error('Risposta Firebase non valida.');
-  return rows.filter(x=>x.document).map(x=>decodeRecord(x.document,prefix));
+  let saved=null;
+  try{saved=await checkpoint?.get();}catch{}
+  const usable=saved?.key===h.updateTime&&saved.generation===h.generation&&saved.after===after
+   &&Array.isArray(saved.records)&&Array.isArray(saved.cursor)&&saved.cursor.length===2;
+  const records=usable?saved.records:[];
+  let cursor=usable?saved.cursor:null;
+  if(records.length)onProgress?.(records.length);
+  for(;;){
+   const rows=await call('/'+parent+':runQuery',{structuredQuery:{from:[{collectionId:'records'}],
+    where:filters.length===1?filters[0]:{compositeFilter:{op:'AND',filters}},
+    orderBy:[{field:{fieldPath:'rev'},direction:'ASCENDING'},{field:{fieldPath:'__name__'},direction:'ASCENDING'}],
+    limit:PAGE_SIZE,...(cursor?{startAt:{values:cursor,before:false}}:{})}});
+   if(!Array.isArray(rows)||rows.some(x=>x.error))throw problem('service','Firebase ha interrotto la lettura. Riprova con «Rileggi Firebase».');
+   const docs=rows.filter(x=>x.document).map(x=>x.document);
+   records.push(...docs.map(d=>decodeRecord(d,prefix)));
+   if(docs.length)onProgress?.(records.length);
+   if(docs.length<PAGE_SIZE)return records;
+   const last=docs.at(-1), next=[{integerValue:last.fields.rev.integerValue},{referenceValue:last.name}];
+   if(cursor?.[1]?.referenceValue===last.name)throw Error('Paginazione Firebase non valida.');
+   cursor=next;
+   if(signal?.aborted)throw signal.reason;
+   try{await checkpoint?.put({key:h.updateTime,generation:h.generation,after,records,cursor});}catch{}
+  }
  }
  async function remember(next){
-  signal?.throwIfAborted();state=next;
+  if(signal?.aborted)throw signal.reason;state=next;
   // A cache error is not a failed cloud operation.
   if(cache)try{await cache.put(next);}catch{}
-  signal?.throwIfAborted();
+  if(signal?.aborted)throw signal.reason;
  }
  async function read(){
   let candidate=state;
@@ -99,6 +134,7 @@ export function openFirebaseLibrary({getIdToken,uid,projectId,cache,signal,fetch
    if(!observed||observed.generation!==h.generation||observed.revision!==h.revision)continue;
    const library=recordsToLibrary(records);
    await remember({generation:h.generation,revision:h.revision,records});
+   try{await checkpoint?.put(null);}catch{}
    return {library,revision:h.revision};
   }
   throw conflict();
@@ -121,5 +157,13 @@ export function openFirebaseLibrary({getIdToken,uid,projectId,cache,signal,fetch
   await remember({generation:h.generation,revision:expectedRevision+1,records});
   return {library:recordsToLibrary(records),revision:expectedRevision+1};
  }
- return {read,write};
+ async function readCached(){
+  if(!cache)return null;
+  try{
+   const item=await cache.get();
+   if(signal?.aborted||!item||!validGeneration(item.generation)||!validRevision(item.revision))return null;
+   return recordsToLibrary(item.records);
+  }catch{return null;}
+ }
+ return {read,write,readCached};
 }
