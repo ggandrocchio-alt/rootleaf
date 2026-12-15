@@ -1,0 +1,21 @@
+<!doctype html><html lang="it" data-theme="dark"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://www.gstatic.com https://apis.google.com; style-src 'self'; img-src 'self' https:; connect-src 'self' https://rootleaf.mixedhen128.chatgpt.site https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://rootleaf-sync.firebaseapp.com https://www.googleapis.com; frame-src https://www.youtube-nocookie.com https://rootleaf-sync.firebaseapp.com https://accounts.google.com; media-src https: blob:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="theme-color" content="#0e1e27"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="description" content="Feed, bacheche e archivio. La tua rassegna, sul web."><title>Rootleaf</title>
+<link rel="manifest" href="./manifest.webmanifest"><link rel="icon" href="./icon.svg"><link rel="apple-touch-icon" href="./icon-192.png"><link rel="stylesheet" href="./style.css">
+<script type="module" src="./app.mjs"></script></head><body>
+<div class="shell">
+<aside id="rail" class="rail" aria-label="Navigazione e fonti"></aside>
+<main id="main">
+<header id="top"></header>
+<section id="content"></section>
+</main>
+<nav id="mobile" class="mobile" aria-label="Navigazione"></nav>
+<button id="mobile-scrim" class="scrim" aria-label="Chiudi fonti" hidden></button>
+</div>
+<dialog id="dialog"><div id="dialog-body"></div></dialog>
+<input id="file" type="file" accept=".opml,.xml,.json,application/json,text/xml" hidden>
+<div id="toast" role="status" aria-live="polite"></div>
+</body></html>
