@@ -8,3 +8,4 @@ Client web installabile di Rootleaf. GitHub Pages serve i file statici dalla rad
 - Questo repository non contiene esportazioni, credenziali server, librerie personali o strumenti di migrazione.
 
 Sync 5: testata a icone, lettura minimale, aggiornamento all’avvio e trascinamento con avanzamento. «Aggiungi feed» accetta anche canali YouTube, handle e link video: il servizio verifica l’Atom pubblico del canale senza inviare dati Firebase.
+Sync 6: i feed HTTP importati vengono provati in HTTPS; gli errori transitori del servizio vengono ritentati una volta.
