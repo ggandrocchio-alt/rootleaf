@@ -1,3 +1,4 @@
+import {fetchDirectFeed} from './public-feed.mjs';
 import {configured, startGoogleAuth} from './firebase-auth.mjs';
 import {empty,parseLibrary,exportLibrary,normalizedUrl,nextId,identity,kindFor,youtubeId,mergeEntries,descendants} from './model.mjs';
 import {parseFeed,parseOpml,safeBody} from './reader.mjs';
@@ -239,7 +240,7 @@ function render(){
   c.innerHTML=toggles+filterBar()+'<div id="items"></div>';
  }else{
   head('La tua libreria','Impostazioni',currentUid?(cloud?'Firebase sincronizza fonti, cartelle e link salvati. Gli articoli scaricati restano in questo browser.':cachedReadOnly?'Stai visualizzando l’ultima copia locale.':'Nessuna modifica verrà inviata finché la libreria non sarà collegata.'):'I dati dell’ospite restano nel browser fino a quando li esporti.','');
-  const account=configured?'<div class="panel"><h2>Account Google</h2><p class="secondary">Versione web: Sync 6</p><p id="cloud-status" role="status">'+E(accountStatus)+'</p>'+(authControls?currentUid?btn('google-sync','refresh','Rileggi Firebase')+btn('google-out','close','Esci da Google'):loadingAccount?'':btn('google-in','link','Accedi con Google','solid'):'')+'</div>':'';
+  const account=configured?'<div class="panel"><h2>Account Google</h2><p class="secondary">Versione web: lettura diretta</p><p id="cloud-status" role="status">'+E(accountStatus)+'</p>'+(authControls?currentUid?btn('google-sync','refresh','Rileggi Firebase')+btn('google-out','close','Esci da Google'):loadingAccount?'':btn('google-in','link','Accedi con Google','solid'):'')+'</div>':'';
   c.innerHTML=account+'<div class="panel"><h2>Libreria Android</h2><p>Importa il JSON di Rootleaf (versione 5) oppure un OPML. Il file esportato è leggibile da Rootleaf Android. Su web il passaggio è manuale: il file su Drive non viene modificato da solo.</p><div class="actions">'+(currentUid?'':btn('import-json','folder','Importa JSON'))+btn('export-json','download','Esporta JSON')+btn('import-opml','feed','Importa OPML')+btn('export-opml','download','Esporta OPML')+'</div></div><div class="panel"><h2>Aspetto e installazione</h2><label>Tema <select id="theme">'+opts([['dark','Scuro'],['light','Chiaro']],presentation.theme)+'</select></label><p>Su Android o Mac usa «Installa» nel menu del browser; su iPhone usa Safari → Condividi → Aggiungi alla schermata Home.</p>'+(installPrompt?btn('install','download','Installa Rootleaf','solid'):'')+'</div><div class="panel"><h2>Organizza le fonti</h2><p>Le cartelle sono visibili nel menu Fonti. Puoi creare sottocartelle o spostare una fonte dalla sua scheda.</p><div>'+btn('add-folder','folder','Nuova cartella')+'</div></div>';
  }
  renderItems();
@@ -270,41 +271,13 @@ function renderReader(){
  }
 }
 async function load(id, signal=controller.signal){
- const input=String(id??'').trim();
- if(/^@[\p{L}\p{M}\d_.-]{1,60}$/u.test(input))id='https://www.youtube.com/'+input;
- let target=/^r\/[A-Za-z0-9_]+\/?$/.test(id)?'https://www.reddit.com/'+id.replace(/\/$/,'')+'/new/.rss':normalizedUrl(/^https?:\/\//i.test(id)?id:'https://'+id);
- if(!target)throw Error('Inserisci l’indirizzo HTTPS del feed.');
- // Older subscriptions synced from Android can still contain an HTTP URL.
- if(target.startsWith('http:'))target='https:'+target.slice(5);
- if(!target.startsWith('https:'))throw Error('Inserisci l’indirizzo HTTPS del feed.');
- const proxy=location.hostname.endsWith('.chatgpt.site')?new URL('/api/feed',location.origin).href:'https://rootleaf.mixedhen128.chatgpt.site/api/feed';
- const request=proxy+'?'+new URLSearchParams({url:target});
- let result;
- for(let attempt=0;attempt<2;attempt++){
-  signal.throwIfAborted();
-  try{
-   const res=await fetch(request,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',signal});
-   if([502,503,504].includes(res.status)){await res.body?.cancel().catch(()=>{});throw new TypeError('Proxy non disponibile');}
-   const out=await res.json().catch(()=>null);
-   if(out&&typeof out.error==='string'&&!res.ok)throw Error(out.error);
-   if(!res.ok||!out||typeof out.xml!=='string'||typeof out.url!=='string')throw new TypeError('Risposta del proxy non valida');
-   result=out;break;
-  }catch(error){
-   if(signal.aborted||error.name==='AbortError')throw error;
-   if(!(error instanceof TypeError))throw error;
-   if(attempt===1){
-    const failure=Error('Non riesco a raggiungere il servizio dei feed. Le voci già scaricate restano disponibili.');
-    failure.code='feed-connection';throw failure;
-   }
-   await new Promise(resolve=>setTimeout(resolve,450));
-  }
- }
- return parseFeed(result.xml,result.url);
+ const out=await fetchDirectFeed(id,{signal});
+ return parseFeed(out.xml,out.url);
 }
 let pendingFeed=null, operation=0;
 function addFeedDialog(){
  pendingFeed=null;operation++;
- dialog('Aggiungi feed','<form data-form="preview"><label>Indirizzo RSS, RSSHub o YouTube<input name="url" required placeholder="URL del canale, del video o @handle" maxlength="2048"></label><button class="solid">Cerca anteprima</button></form><div id="feed-preview" role="status"></div>');
+ dialog('Aggiungi feed','<form data-form="preview"><label>Indirizzo HTTPS del feed<input name="url" required placeholder="https://esempio.it/rss.xml" maxlength="2048"></label><button class="solid">Cerca anteprima</button></form><div id="feed-preview" role="status"></div>');
 }
 function showRefreshStatus(){
  const p=$('#progress');if(p)p.textContent=refreshText;
@@ -457,13 +430,7 @@ async function submit(form){
     const p=await load(get('url'));if(token!==operation||!elem.isConnected)return;
     pendingFeed=p;
     elem.innerHTML='<h3>'+E(p.title)+'</h3><p class="secondary">'+E(p.articles.length)+' voci disponibili</p>'+(p.articles.length?'<ul>'+p.articles.slice(0,5).map(x=>'<li>'+E(x.title)+'</li>').join('')+'</ul>':'<p class="secondary">Il feed è valido, ma al momento è vuoto.</p>')+'<form data-form="follow"><label>Cartella<select name="folder">'+opts(folderOptions(),1)+'</select></label><button class="solid">Segui</button></form>';
-   }catch(err){if(elem.isConnected&&token===operation){elem.textContent=err.message;
-     if(err.code==='feed-connection'&&!location.hostname.endsWith('.chatgpt.site')){
-      const alternative=document.createElement('a');alternative.href='https://rootleaf.mixedhen128.chatgpt.site/';
-      alternative.target='_blank';alternative.rel='noopener noreferrer';alternative.textContent='Apri Rootleaf su ChatGPT Sites';
-      const p=document.createElement('p');p.append(alternative);elem.append(p);
-     }
-    }}
+   }catch(err){if(elem.isConnected&&token===operation)elem.textContent=err.message;}
    finally{form.querySelector('button').disabled=false;}
    return;
   }
